@@ -1,0 +1,151 @@
+require_relative "../lib/workflow"
+require "net/http"
+
+class ReleasePortal
+  attr_reader :app_id
+
+  def initialize(project, uploader)
+    @credentials = project.credentials
+    @project = project
+    @uploader = uploader
+    authenticate
+    app = Spaceship::ConnectAPI::App.find(project.config.fetch("bundle_id"))
+    raise AppStoreRelease::Error, "App non trovata o non accessibile alla chiave: #{project.config['bundle_id']}" unless app
+    @app_id = app.id
+  end
+
+  def authenticate
+    Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
+      key_id: @credentials[:key_id], issuer_id: @credentials[:issuer_id],
+      filepath: @credentials[:key_filepath], duration: 1200, in_house: false
+    )
+  end
+
+  def builds(version: nil, number: nil)
+    authenticate
+    Spaceship::ConnectAPI::Build.all(
+      app_id: app_id, version: version, build_number: number, platform: "IOS",
+      includes: "preReleaseVersion,buildBetaDetail"
+    ).map do |build|
+      {
+        "id" => build.id, "version" => build.app_version, "number" => build.version,
+        "processing_state" => build.processing_state,
+        "missing_export_compliance" => build.build_beta_detail ? build.missing_export_compliance? : nil
+      }
+    end
+  end
+
+  def signing_report
+    authenticate
+    @project.config.fetch("targets").each do |target|
+      bundle = Spaceship::ConnectAPI::BundleId.find(target.fetch("bundle_id"), includes: "bundleIdCapabilities")
+      raise AppStoreRelease::Error, "Registrare il bundle ID su Apple Developer: #{target['bundle_id']}" unless bundle
+      expected = target.fetch("capabilities", [])
+      expected += ["APP_GROUPS"] unless target.fetch("app_groups", []).empty?
+      enabled = bundle.bundle_id_capabilities.map(&:capability_type)
+      missing = expected - enabled
+      raise AppStoreRelease::Error, "Capability da abilitare per #{target['bundle_id']}: #{missing.join(', ')}" unless missing.empty?
+      puts "Identificatore e capability presenti: #{target['bundle_id']}"
+    end
+    certificates = Spaceship::ConnectAPI::Certificate.all(filter: {certificateType: "DISTRIBUTION,IOS_DISTRIBUTION"})
+    puts "Certificati di distribuzione validi visibili sul portale: #{certificates.count(&:valid?)} (chiavi private locali/firma cloud ancora da verificare)"
+    puts "L'associazione degli specifici App Group sarà verificata nei profili e nella firma dell'IPA."
+  rescue Spaceship::UnexpectedResponse => e
+    raise unless e.message.match?(/403|FORBIDDEN|not permitted|not allowed|forbidden/i)
+    puts "La chiave non permette la lettura delle risorse di firma. Predisporre la firma Xcode; accesso all'app verificato separatamente."
+  end
+
+  # Il record buildUploads è disponibile anche prima della normale build.
+  def upload_status(version:, number:)
+    token = authenticate
+    uri = URI("https://api.appstoreconnect.apple.com/v1/apps/#{app_id}/buildUploads")
+    uri.query = URI.encode_www_form(
+      "filter[cfBundleShortVersionString]" => version, "filter[cfBundleVersion]" => number,
+      "filter[platform]" => "IOS", "fields[buildUploads]" => "cfBundleShortVersionString,cfBundleVersion,state"
+    )
+    request = Net::HTTP::Get.new(uri)
+    request["Authorization"] = "Bearer #{token.text}"
+    response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true, open_timeout: 20, read_timeout: 30) { |http| http.request(request) }
+    if %w[403 404].include?(response.code)
+      puts "Diagnostica buildUploads non accessibile (HTTP #{response.code}); resta disponibile il controllo builds."
+      return nil
+    end
+    raise AppStoreRelease::Error, "Lettura buildUploads fallita: HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+    upload = JSON.parse(response.body).fetch("data").find do |item|
+      attributes = item.fetch("attributes")
+      attributes["cfBundleShortVersionString"] == version && attributes["cfBundleVersion"] == number
+    end
+    return nil unless upload
+    detail = upload.fetch("attributes").fetch("state")
+    detail = {"state" => detail} if detail.is_a?(String)
+    {"id" => upload.fetch("id"), "state" => detail.fetch("state"),
+     "errors" => detail.fetch("errors", []), "warnings" => detail.fetch("warnings", [])}
+  end
+
+  def upload(ipa, data)
+    authenticate
+    @uploader.call(
+      api_key: {key_id: @credentials[:key_id], issuer_id: @credentials[:issuer_id],
+                key: File.read(@credentials[:key_filepath]), in_house: false},
+      ipa: ipa, app_identifier: @project.config.fetch("bundle_id"), apple_id: app_id,
+      app_platform: "ios", app_version: data.fetch("version"), build_number: data.fetch("build_number").to_s,
+      skip_submission: true, skip_waiting_for_build_processing: true,
+      distribute_only: false, submit_beta_review: false, expire_previous_builds: false,
+      distribute_external: false, notify_external_testers: false
+    )
+  end
+end
+
+def release_project
+  AppStoreRelease::Project.new(ENV.fetch("SAGA_RELEASE_CONFIG"))
+end
+
+desc "Verifica accesso all'app e numerazione, senza modifiche su Apple"
+lane :check do
+  project = release_project
+  AppStoreRelease::Workflow.new(project, ReleasePortal.new(project, nil)).check
+end
+
+desc "Genera e verifica un IPA App Store, senza caricarlo"
+lane :build do
+  project = release_project
+  project.with_lock do
+    AppStoreRelease::Workflow.new(project, ReleasePortal.new(project, nil)).build
+  end
+end
+
+desc "Legge lo stato Apple dell'ultima build senza caricare nulla"
+lane :status do
+  project = release_project
+  project.with_lock do
+    AppStoreRelease::Workflow.new(project, ReleasePortal.new(project, nil)).status
+  end
+end
+
+desc "Riprende l'esportazione dell'archivio già compilato, senza nuova build"
+lane :export do
+  project = release_project
+  project.with_lock do
+    AppStoreRelease::Workflow.new(project, ReleasePortal.new(project, nil)).export
+  end
+end
+
+desc "Carica l'IPA già verificato; nessun invio a revisione o distribuzione"
+lane :upload do |options|
+  project = release_project
+  project.with_lock do
+    portal = ReleasePortal.new(project, ->(parameters) { upload_to_testflight(parameters) })
+    AppStoreRelease::Workflow.new(project, portal).upload(retry_uncertain: options[:retry].to_s == "true")
+  end
+end
+
+desc "Build + upload su App Store Connect; revisione e rilascio manuali"
+lane :publish do
+  project = release_project
+  project.with_lock do
+    portal = ReleasePortal.new(project, ->(parameters) { upload_to_testflight(parameters) })
+    workflow = AppStoreRelease::Workflow.new(project, portal)
+    workflow.build
+    workflow.upload
+  end
+end

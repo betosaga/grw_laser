@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "app_name": "GRW Laser",
+  "bundle_id": "uncom.saga.grwlaser",
+  "team_id": "AFQ9J93BZR",
+  "apple": {
+    "key_id": "U69U6CN455",
+    "issuer_id": "360d5ea2-4ebd-40a0-9d6b-cd9d7b9c3393",
+    "key_file": "~/AuthKey_U69U6CN455.p8",
+    "signing_auth": "xcode_account"
+  },
+  "project": {
+    "workspace": "ios/Runner.xcworkspace",
+    "scheme": "Runner",
+    "configuration": "Release",
+    "pubspec": "pubspec.yaml",
+    "flutter_args": []
+  },
+  "targets": [
+    {"bundle_id": "uncom.saga.grwlaser", "app_groups": [], "capabilities": []}
+  ],
+  "production_checks": [],
+  "quality_commands": [
+    ["flutter", "analyze", "--no-pub", "lib", "test"],
+    ["flutter", "test", "--no-pub"]
+  ]
+}

@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+
+RELEASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export SAGA_RELEASE_CONFIG="${SAGA_RELEASE_CONFIG:-$RELEASE_DIR/appstore.json}"
+export BUNDLE_GEMFILE="$RELEASE_DIR/Gemfile"
+export BUNDLE_PATH="$RELEASE_DIR/vendor/bundle"
+export BUNDLE_USER_HOME="$RELEASE_DIR/.bundle-user"
+export FASTLANE_SKIP_UPDATE_CHECK=1
+export FASTLANE_HIDE_CHANGELOG=1
+export FASTLANE_HIDE_GITHUB_ISSUES=1
+export FASTLANE_HIDE_BACKTRACE=1
+export FASTLANE_OPT_OUT_USAGE=1
+export CI=1
+
+ACTION="${1:-help}"
+if [ "$#" -gt 0 ]; then shift; fi
+case "$ACTION" in
+  doctor) exec ruby "$RELEASE_DIR/lib/appstore.rb" doctor ;;
+  setup) cd "$RELEASE_DIR"; exec bundle install ;;
+  install) exec ruby "$RELEASE_DIR/install.rb" "$@" ;;
+  package)
+    mkdir -p "$RELEASE_DIR/../build"
+    PACKAGE_PATH="$RELEASE_DIR/../build/appstore-kit.tar.gz"
+    tar -czf "$PACKAGE_PATH" -C "$RELEASE_DIR/.." \
+      release/.gitignore release/appstore release/appstore.json \
+      release/Gemfile release/Gemfile.lock release/README.md release/install.rb \
+      release/lib/appstore.rb release/lib/workflow.rb \
+      release/fastlane/Fastfile release/tests/release_test.rb
+    echo "Pacchetto esportato: $PACKAGE_PATH"
+    ;;
+  check|build|export|upload|publish|status)
+    cd "$RELEASE_DIR"
+    if ! bundle check >/dev/null 2>&1; then
+      echo "Dipendenze mancanti: esegui bash release/appstore setup" >&2
+      exit 1
+    fi
+    exec bundle exec fastlane "$ACTION" "$@"
+    ;;
+  help|--help|-h)
+    echo "Uso: bash release/appstore {doctor|setup|check|build|export|upload|publish|status|package|install}"
+    echo "install /percorso/progetto = copia il kit e integra AGENTS.md senza sovrascrivere release/ esistenti."
+    echo "publish = build + upload su App Store Connect. Nessuna revisione o distribuzione."
+    echo "upload retry:true = ritenta SOLO dopo aver chiarito un upload dall'esito incerto."
+    ;;
+  *) echo "Comando sconosciuto: $ACTION" >&2; exit 2 ;;
+esac

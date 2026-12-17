@@ -1,0 +1,9 @@
+/vendor/
+/.bundle/
+/.bundle-user/
+/fastlane/report.xml
+/fastlane/README.md
+*.log
+*.p8
+*.p12
+*.mobileprovision
